@@ -8,9 +8,19 @@
 </head>
 <body class="bg-slate-900 text-slate-100 p-6">
     <div class="max-w-4xl mx-auto space-y-6">
-        <div class="flex items-center justify-between">
+        <div class="flex items-center justify-between flex-wrap gap-3">
             <h1 class="text-2xl font-bold">Админка: Уведомления и интеграции</h1>
-            <a href="/task/dashboard" class="text-sm px-3 py-2 rounded bg-slate-700 hover:bg-slate-600">Назад</a>
+            <div class="flex items-center gap-2">
+                <a href="/dashboard.html"
+                   class="text-sm px-3 py-2 rounded bg-slate-700 hover:bg-slate-600 flex items-center gap-2 border border-slate-600"
+                   title="Вернуться на портал">
+                    <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 19l-7-7 7-7"/>
+                    </svg>
+                    На портал
+                </a>
+                <a href="/task/dashboard" class="text-sm px-3 py-2 rounded bg-slate-700 hover:bg-slate-600">Назад</a>
+            </div>
         </div>
 
         <div class="bg-slate-800 border border-slate-700 rounded-xl p-5 space-y-3">
