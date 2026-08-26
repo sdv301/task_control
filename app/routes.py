@@ -795,6 +795,10 @@ def analytics():
         year = int(period_value) if period_value.isdigit() else now.year
         start_date = datetime(year, 1, 1)
         end_date = datetime(year + 1, 1, 1)
+    elif period in ('7d', '30d', '90d'):
+        # Скользящие периоды для единой аналитики портала
+        start_date = now - timedelta(days=int(period[:-1]))
+        end_date = now
     elif period == 'all':
         start_date = None
         end_date = None
@@ -852,11 +856,18 @@ def analytics():
         if ex_total == 0:
             continue
         ex_completed = sum(1 for t in ex_tasks if t.status == 'Выполнено')
+        # Реальный средний срок исполнения: created_at → updated_at по выполненным
+        completed_timed = [
+            max((t.updated_at - t.created_at).days, 0)
+            for t in ex_tasks
+            if t.status == 'выполнено' and t.created_at and t.updated_at
+        ]
         top_executors.append({
             'name': ex.name,
             'total': ex_total,
             'completed': ex_completed,
-            'percentage': int(ex_completed / ex_total * 100) if ex_total > 0 else 0
+            'percentage': int(ex_completed / ex_total * 100) if ex_total > 0 else 0,
+            'avg_days': round(sum(completed_timed) / len(completed_timed)) if completed_timed else None,
         })
     top_executors.sort(key=lambda x: x['percentage'], reverse=True)
 
