@@ -74,9 +74,12 @@ def get_current_user():
     if hasattr(g, '_portal_user'):
         return g._portal_user
 
+    from urllib.parse import unquote
+
     user_id = request.headers.get('X-User-Id')
-    user_role = request.headers.get('X-User-Role', 'viewer')
-    user_name = request.headers.get('X-User-Name', '')
+    # Роль/логин могут быть percent-encoded (кириллица в кастомных ролях)
+    user_role = unquote(request.headers.get('X-User-Role', 'viewer') or 'viewer')
+    user_name = unquote(request.headers.get('X-User-Name', '') or '')
 
     if not user_id:
         return None
