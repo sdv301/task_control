@@ -15,62 +15,104 @@
 """
 import os
 import logging
+import threading
+import time
 from functools import wraps
-from flask import request, jsonify, g, render_template, make_response
+from flask import request, jsonify, g, make_response
 
 logger = logging.getLogger('portal_auth')
 
-# В prod всегда false. true — только для локальной отладки без nginx.
+_PERM_CACHE_TTL = float(os.getenv('PORTAL_AUTH_CACHE_TTL', '15'))
+_perm_cache = {}
+_perm_lock = threading.Lock()
+_pool = None
+_pool_lock = threading.Lock()
+
 DEV_AUTH_BYPASS = os.getenv('PORTAL_AUTH_DEV_BYPASS', 'false').lower() in ('1', 'true', 'yes')
 
-# ── Подключение к БД для проверки прав ──
+if DEV_AUTH_BYPASS:
+    logging.getLogger('portal_auth').warning(
+        'PORTAL_AUTH_DEV_BYPASS включён — запросы без заголовков nginx проходят без RBAC'
+    )
+
 _db_url = None
 
 
 def _get_db_url():
     global _db_url
     if _db_url is None:
-        _db_url = os.getenv('DATABASE_URL', '')
+        raw = os.getenv('DATABASE_URL', '')
+        # psycopg2.connect() не понимает диалект SQLAlchemy «postgresql+psycopg2://»
+        _db_url = raw.replace('+psycopg2', '', 1) if '+psycopg2' in raw else raw
     return _db_url
 
 
+def _get_pool():
+    """Один пул на процесс вместо нового соединения на каждый запрос."""
+    global _pool
+    db_url = _get_db_url()
+    if not db_url:
+        return None
+    if _pool is None:
+        with _pool_lock:
+            if _pool is None:
+                from psycopg2.pool import ThreadedConnectionPool
+                _pool = ThreadedConnectionPool(1, 4, db_url)
+    return _pool
+
+
 def _check_permission(user_id, module, permission_type='can_read'):
-    """Проверить права пользователя на модуль через PostgreSQL.
-
-    Args:
-        user_id: ID пользователя
-        module: Название модуля (fuel, reserves, tasks, fire, flood, planner)
-        permission_type: 'can_read', 'can_write' или 'can_admin'
-
-    Returns:
-        bool: True если есть права
-    """
+    if permission_type not in ('can_read', 'can_write', 'can_admin'):
+        return False
     db_url = _get_db_url()
     if not db_url:
         logger.warning('DATABASE_URL не задан — пропускаем проверку прав')
         return True
 
+    cache_key = (int(user_id), str(module), permission_type)
+    now = time.monotonic()
+    with _perm_lock:
+        hit = _perm_cache.get(cache_key)
+        if hit and hit[1] > now:
+            return hit[0]
+
+    conn = None
     try:
-        import psycopg2
-        conn = psycopg2.connect(db_url)
+        pool = _get_pool()
+        conn = pool.getconn()
         cur = conn.cursor()
-        cur.execute(
-            f'SELECT {permission_type} FROM user_permissions WHERE user_id = %s AND module = %s',
-            (user_id, module)
-        )
+        sql = {
+            'can_read': 'SELECT can_read FROM user_permissions WHERE user_id = %s AND module = %s',
+            'can_write': 'SELECT can_write FROM user_permissions WHERE user_id = %s AND module = %s',
+            'can_admin': 'SELECT can_admin FROM user_permissions WHERE user_id = %s AND module = %s',
+        }[permission_type]
+        cur.execute(sql, (int(user_id), module))
         row = cur.fetchone()
-        conn.close()
-        return bool(row and row[0])
+        cur.close()
+        allowed = bool(row and row[0])
     except Exception as e:
-        logger.error(f'Ошибка проверки прав: {e}')
+        logger.error('Ошибка проверки прав: %s', e)
+        if conn is not None:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
         return False
+    finally:
+        if conn is not None:
+            try:
+                _get_pool().putconn(conn)
+            except Exception:
+                pass
+
+    with _perm_lock:
+        if len(_perm_cache) > 4000:
+            _perm_cache.clear()
+        _perm_cache[cache_key] = (allowed, now + _PERM_CACHE_TTL)
+    return allowed
 
 
 def get_current_user():
-    """Получить данные текущего пользователя из заголовков Nginx.
-
-    Nginx устанавливает эти заголовки после auth_request к auth-service.
-    """
     if hasattr(g, '_portal_user'):
         return g._portal_user
 
@@ -110,18 +152,21 @@ def _forbidden_response(error_msg, module, permission_type):
             'required': permission_type,
         }), 403
 
-    landing_403 = os.path.normpath(
-        os.path.join(os.path.dirname(__file__), '..', '..', 'landing', '403.html')
+    # Nginx (proxy_intercept_errors) serves branded /403.html for UI.
+    # Fallback without Jinja template — landing/ is not in app containers.
+    html = (
+        "<!DOCTYPE html><html lang=\"ru\"><head><meta charset=\"utf-8\">"
+        "<meta http-equiv=\"refresh\" content=\"0;url=/403.html\">"
+        "<title>403</title></head><body>"
+        f"<p>{error_msg}</p>"
+        "<p><a href=\"/403.html\">403</a> · "
+        "<a href=\"/dashboard.html\">Dashboard</a></p>"
+        "</body></html>"
     )
-    if os.path.isfile(landing_403):
-        with open(landing_403, encoding='utf-8') as fh:
-            return make_response(fh.read(), 403, {'Content-Type': 'text/html; charset=utf-8'})
-
-    return make_response(render_template('forbidden.html'), 403)
+    return make_response(html, 403, {"Content-Type": "text/html; charset=utf-8"})
 
 
 def _require_permission(module, permission_type, error_msg):
-    """Фабрика декораторов для проверки прав."""
     def decorator(f):
         @wraps(f)
         def decorated(*args, **kwargs):
@@ -134,11 +179,9 @@ def _require_permission(module, permission_type, error_msg):
                 logger.warning('Запрос без авторизации: %s %s', request.method, request.path)
                 return _forbidden_response('Требуется авторизация', module, permission_type)
 
-            # Admin всегда имеет полный доступ
             if user['role'] == 'admin':
                 return f(*args, **kwargs)
 
-            # Проверяем права в БД
             if not _check_permission(user['user_id'], module, permission_type):
                 return _forbidden_response(error_msg, module, permission_type)
 
@@ -148,27 +191,33 @@ def _require_permission(module, permission_type, error_msg):
 
 
 def require_read(module):
-    """Декоратор: требуется право на чтение модуля.
-
-    @require_read('fuel')
-    def get_companies(): ...
-    """
     return _require_permission(module, 'can_read', 'Нет доступа на чтение этого раздела')
 
 
-def require_write(module):
-    """Декоратор: требуется право на запись/загрузку в модуле.
+def require_read_if_authenticated(module):
+    """can_read только для уже авторизованных. Аноним и внутренний бот не блокируются.
 
-    @require_write('fuel')
-    def upload_file(): ...
+    Нужно планеру (task_on_day). В остальных сервисах функция просто доступна,
+    чтобы копии portal_auth не расходились.
     """
+    def decorator(f):
+        @wraps(f)
+        def decorated(*args, **kwargs):
+            user = get_current_user()
+            if not user or user['role'] == 'admin':
+                return f(*args, **kwargs)
+            if not _check_permission(user['user_id'], module, 'can_read'):
+                return _forbidden_response(
+                    'Нет доступа на чтение этого раздела', module, 'can_read'
+                )
+            return f(*args, **kwargs)
+        return decorated
+    return decorator
+
+
+def require_write(module):
     return _require_permission(module, 'can_write', 'Нет доступа на изменение данных в этом разделе')
 
 
 def require_admin(module):
-    """Декоратор: требуется право на администрирование модуля.
-
-    @require_admin('tasks')
-    def delete_all_tasks(): ...
-    """
     return _require_permission(module, 'can_admin', 'Нет административного доступа к этому разделу')

@@ -1,6 +1,5 @@
 # Python
 __pycache__/
-__pycache__
 *.py[cod]
 *$py.class
 *.so
@@ -25,12 +24,10 @@ instance/
 *.db
 *.sqlite3
 
-# Docker
-.dockerignore
-
 # Logs
 *.log
 logs/
+app/logs/
 
 # IDE
 .vscode/
@@ -49,6 +46,11 @@ xlsx_unzip/
 xlsx_unzip2/
 sample.xlsx
 fix_db.py
+
+# Разовые артефакты и старые копии
+_backup/
+exec_output.txt
+pdf_extraction_debug.txt
 
 # Static generated files
 app/static/generated/

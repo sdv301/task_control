@@ -358,13 +358,40 @@ def get_report_preview(report_id):
 
 def compute_district_completeness():
     """Полнота сдачи отчётов по районам."""
-    from models import Executor, Task
+    from collections import defaultdict
+    from models import Executor, Task, YandexReport, YandexReportTaskLink, db
     from services.districts import DISTRICTS
-    from services.yandex_disk import _task_has_yandex_link
+
+    names = list(DISTRICTS.keys())
+    executors = Executor.query.filter(Executor.name.in_(names)).all() if names else []
+    by_name = {executor.name: executor for executor in executors}
+    ex_ids = [executor.id for executor in executors]
+    tasks = Task.query.filter(Task.executor_id.in_(ex_ids)).all() if ex_ids else []
+    by_executor = defaultdict(list)
+    task_ids = []
+    for task in tasks:
+        by_executor[task.executor_id].append(task)
+        task_ids.append(task.id)
+    linked = set()
+    if task_ids:
+        linked.update(
+            task_id
+            for (task_id,) in db.session.query(YandexReport.task_id).filter(
+                YandexReport.task_id.in_(task_ids)
+            ).all()
+            if task_id
+        )
+        linked.update(
+            task_id
+            for (task_id,) in db.session.query(YandexReportTaskLink.task_id).filter(
+                YandexReportTaskLink.task_id.in_(task_ids)
+            ).all()
+            if task_id
+        )
 
     rows = []
-    for name in DISTRICTS.keys():
-        ex = Executor.query.filter_by(name=name).first()
+    for name in names:
+        ex = by_name.get(name)
         if not ex:
             rows.append({
                 "name": name, "total": 0, "verified": 0, "missing": 0,
@@ -372,10 +399,10 @@ def compute_district_completeness():
                 "missing_items": [],
             })
             continue
-        tasks = Task.query.filter_by(executor_id=ex.id).all()
-        verified = [t for t in tasks if _task_has_yandex_link(t)]
-        missing = [t for t in tasks if not _task_has_yandex_link(t)]
-        total = len(tasks)
+        ex_tasks = by_executor.get(ex.id) or []
+        verified = [task for task in ex_tasks if task.id in linked]
+        missing = [task for task in ex_tasks if task.id not in linked]
+        total = len(ex_tasks)
         pct = int(len(verified) / total * 100) if total else 0
         if pct >= 100 and total > 0:
             st = "full"
@@ -393,8 +420,8 @@ def compute_district_completeness():
             "percentage": pct,
             "status": st,
             "missing_items": [
-                {"item_number": t.item_number, "title": (t.title or "")[:80]}
-                for t in missing[:10]
+                {"item_number": task.item_number, "title": (task.title or "")[:80]}
+                for task in missing[:10]
             ],
         })
     rows.sort(key=lambda x: (-x["percentage"], x["name"]))
