@@ -5,7 +5,7 @@ import logging
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.utils import formataddr
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from services.task_timing import (
     days_word,
@@ -13,6 +13,7 @@ from services.task_timing import (
     overdue_days_from_deadline,
     safe_deadline,
 )
+from sqlalchemy.orm import joinedload
 from services.email_templates import (
     build_district_email_html,
     build_district_email_plain,
@@ -204,10 +205,6 @@ def send_notification(email, subject, body, district_name=None, content_rows=Non
         return False
 
 
-def _already_sent(TaskNotificationLog, task_id, notification_type):
-    return TaskNotificationLog.query.filter_by(task_id=task_id, notification_type=notification_type).first() is not None
-
-
 def _task_notify_context(task, now):
     executor = task.executor.name if task.executor else "Не назначен"
     deadline = safe_deadline(task)
@@ -250,10 +247,14 @@ def send_overdue_digest(app):
             return {"ok": False, "error": "Добавьте получателей в админке"}, 400
 
         now = datetime.now()
-        overdue_tasks = [
-            t for t in Task.query.filter(Task.status != "Выполнено").all()
-            if safe_deadline(t) and safe_deadline(t) < now
-        ]
+        overdue_tasks = (
+            Task.query.filter(
+                Task.status != "Выполнено",
+                Task.deadline.isnot(None),
+                Task.deadline < now,
+                Task.deadline < datetime(2099, 1, 1),
+            ).all()
+        )
         subject = f"КЧС: сводка просроченных ({len(overdue_tasks)}) — {now.strftime('%d.%m.%Y')}"
         body = _build_overdue_digest_body(overdue_tasks, now)
 
@@ -277,7 +278,24 @@ def check_deadlines_and_notify(app):
 
         now = datetime.utcnow()
         recipients = [r.email for r in NotificationRecipient.query.filter_by(is_active=True).all() if r.email]
-        tasks = Task.query.filter(Task.status != "Выполнено").all()
+        horizon = now + timedelta(days=8)
+        tasks = (
+            Task.query.options(joinedload(Task.executor))
+            .filter(
+                Task.status != "Выполнено",
+                Task.deadline.isnot(None),
+                Task.deadline < horizon,
+                Task.deadline < datetime(2099, 1, 1),
+            )
+            .all()
+        )
+        already_sent = {
+            (row.task_id, row.notification_type)
+            for row in TaskNotificationLog.query.with_entities(
+                TaskNotificationLog.task_id,
+                TaskNotificationLog.notification_type,
+            ).all()
+        }
 
         for task in tasks:
             if not task.deadline or task.deadline.year >= 2099:
@@ -312,7 +330,7 @@ def check_deadlines_and_notify(app):
                     f"До срока осталось {days_left} {days_word(days_left)}",
                 )
 
-            if not notify_type or _already_sent(TaskNotificationLog, task.id, notify_type):
+            if not notify_type or (task.id, notify_type) in already_sent:
                 stats["skipped"] += 1
                 continue
 
@@ -334,6 +352,7 @@ def check_deadlines_and_notify(app):
                 notification_type=notify_type,
                 channel="email" if settings.enable_email else "local",
             ))
+            already_sent.add((task.id, notify_type))
             stats["notified"] += 1
 
         db.session.commit()

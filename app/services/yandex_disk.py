@@ -157,6 +157,7 @@ class YandexDiskClient:
     def __init__(self, token=None):
         self.token = token or YANDEX_TOKEN
         self.headers = {"Authorization": f"OAuth {self.token}"}
+        self.district_errors = {}
 
     def _check_token(self):
         if not self.token:
@@ -223,6 +224,7 @@ class YandexDiskClient:
 
         # Подгружаем публичные папки районов (РАБОТАЕТ БЕЗ ТОКЕНА)
         if folder_path is None:
+            self.district_errors = {}
             try:
                 from concurrent.futures import ThreadPoolExecutor, as_completed
                 from services.districts import DISTRICTS
@@ -237,6 +239,7 @@ class YandexDiskClient:
                         try:
                             files.extend(future.result())
                         except Exception as e:
+                            self.district_errors[district_name] = str(e)
                             logging.error(f"Ошибка загрузки папки {district_name}: {e}")
             except Exception as e:
                 logging.error(f"Ошибка загрузки публичных ссылок: {e}")
@@ -818,15 +821,53 @@ def _mark_superseded(executor_id, filename, new_report_id):
         old.superseded_by_id = new_report_id
 
 
-def _report_needs_linking(report):
-    from models import YandexReportTaskLink
+def _report_needs_linking(report, linked_report_ids=None):
     if report.superseded_by_id:
         return False
     if report.completeness_status == "full":
         return False
     if (report.items_matched or 0) > 0:
         return False
+    if linked_report_ids is not None:
+        return report.id not in linked_report_ids
+    from models import YandexReportTaskLink
     return YandexReportTaskLink.query.filter_by(report_id=report.id).count() == 0
+
+
+def build_districts_status(files, errors=None):
+    """Собрать статус районов из уже скачанного списка, без второго обхода API."""
+    from collections import defaultdict
+    from services.districts import DISTRICTS
+
+    errors = errors or {}
+    grouped = defaultdict(list)
+    for item in files or []:
+        sender = item.get("_folder_sender")
+        if sender:
+            grouped[sender].append(item.get("name", ""))
+
+    rows = []
+    for name, url in DISTRICTS.items():
+        filenames = grouped.get(name) or []
+        if name in errors and not filenames:
+            rows.append({
+                "name": name,
+                "url": url,
+                "file_count": 0,
+                "files": [],
+                "status": "error",
+                "error": errors[name],
+            })
+            continue
+        rows.append({
+            "name": name,
+            "url": url,
+            "file_count": len(filenames),
+            "files": filenames[:10],
+            "status": "ok" if filenames else "empty",
+        })
+    rows.sort(key=lambda x: (0 if x["status"] == "ok" else 1, x["name"]))
+    return rows
 
 
 def scan_districts_status(client=None):
@@ -873,7 +914,7 @@ def scan_reports(app):
     Основная функция сканирования отчётов с Яндекс.Диска.
     Возвращает словарь с результатами синхронизации.
     """
-    from models import db, Executor, Task, YandexReport
+    from models import db, Executor, Task, YandexReport, YandexReportTaskLink
 
     client = YandexDiskClient()
     results = {
@@ -889,7 +930,9 @@ def scan_reports(app):
 
     try:
         files = client.list_files()
-        results["districts_status"] = scan_districts_status(client)
+        results["districts_status"] = build_districts_status(
+            files, getattr(client, "district_errors", None)
+        )
     except ValueError as e:
         results["errors"].append(str(e))
         return results
@@ -910,6 +953,28 @@ def scan_reports(app):
         try:
             db.session.rollback()
             executors = Executor.query.all()
+            known_hashes = {
+                file_hash
+                for (file_hash,) in db.session.query(YandexReport.file_hash).all()
+                if file_hash
+            }
+            linked_report_ids = {
+                report_id
+                for (report_id,) in db.session.query(YandexReportTaskLink.report_id).distinct()
+            }
+
+            def _refresh_sync_sets():
+                known_hashes.clear()
+                known_hashes.update(
+                    file_hash
+                    for (file_hash,) in db.session.query(YandexReport.file_hash).all()
+                    if file_hash
+                )
+                linked_report_ids.clear()
+                linked_report_ids.update(
+                    report_id
+                    for (report_id,) in db.session.query(YandexReportTaskLink.report_id).distinct()
+                )
 
             for file_info in files:
                 try:
@@ -924,21 +989,23 @@ def scan_reports(app):
                         sender_name = _extract_sender_from_filename(file_name)
                     matched_executor = _fuzzy_match_executor(sender_name, executors)
 
-                    existing = YandexReport.query.filter_by(file_hash=file_hash).first()
-                    if existing:
+                    if file_hash in known_hashes:
                         results["skipped"] += 1
-                        if matched_executor and _report_needs_linking(existing):
-                            response_meta = _build_response_meta(
-                                file_name, client, file_info, download_pdf=True
-                            )
-                            closed = _link_report_to_tasks(
-                                existing, matched_executor, file_info, response_meta
-                            )
-                            if closed:
-                                results["linked"] += 1
-                                results["items_closed"] += closed
-                            else:
-                                results["unmatched"] += 1
+                        if matched_executor:
+                            existing = YandexReport.query.filter_by(file_hash=file_hash).first()
+                            if existing and _report_needs_linking(existing, linked_report_ids):
+                                response_meta = _build_response_meta(
+                                    file_name, client, file_info, download_pdf=True
+                                )
+                                closed = _link_report_to_tasks(
+                                    existing, matched_executor, file_info, response_meta
+                                )
+                                if closed:
+                                    linked_report_ids.add(existing.id)
+                                    results["linked"] += 1
+                                    results["items_closed"] += closed
+                                else:
+                                    results["unmatched"] += 1
                         continue
 
                     received_at = _parse_received_at(file_info)
@@ -960,6 +1027,7 @@ def scan_reports(app):
                     )
                     db.session.add(report)
                     db.session.flush()
+                    known_hashes.add(file_hash)
                     if matched_executor:
                         _mark_superseded(matched_executor.id, file_name, report.id)
 
@@ -967,6 +1035,7 @@ def scan_reports(app):
                     if matched_executor:
                         closed = _link_report_to_tasks(report, matched_executor, file_info, response_meta)
                         if closed:
+                            linked_report_ids.add(report.id)
                             results["linked"] += 1
                             results["items_closed"] += closed
                         else:
@@ -984,12 +1053,16 @@ def scan_reports(app):
 
                 except Exception as e:
                     db.session.rollback()
+                    try:
+                        _refresh_sync_sets()
+                    except Exception:
+                        logging.warning("Не удалось обновить кэш синхронизации после отката")
                     results["errors"].append(f"Ошибка обработки '{file_info.get('name', '?')}': {str(e)}")
                     logging.error(f"Ошибка обработки файла с Яндекс.Диска: {e}")
 
             # Повторная привязка отчётов, которые есть на диске, но ещё без связей
             for report in YandexReport.query.all():
-                if not _report_needs_linking(report):
+                if not _report_needs_linking(report, linked_report_ids):
                     continue
                 fresh_info = files_by_hash.get(report.file_hash)
                 if not fresh_info:
@@ -1007,6 +1080,7 @@ def scan_reports(app):
                     )
                     closed = _link_report_to_tasks(report, executor, fresh_info, response_meta)
                     if closed:
+                        linked_report_ids.add(report.id)
                         results["linked"] += 1
                         results["items_closed"] += closed
                 except Exception as e:

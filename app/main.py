@@ -1,5 +1,4 @@
 import os
-import platform
 from flask import Flask
 from routes import main
 from models import db
@@ -23,7 +22,7 @@ if not _default_db:
 
 app.config['SQLALCHEMY_DATABASE_URI'] = _default_db
 app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
-app.secret_key = 'dev-secret'
+app.secret_key = os.environ.get('SECRET_KEY', 'dev-secret')
 
 db.init_app(app)
 
@@ -63,8 +62,27 @@ with app.app_context():
             db.session.execute(text(sql))
         if migrations:
             db.session.commit()
+        # create_all не добавляет индексы на уже существующие таблицы.
+        for sql in (
+            "CREATE INDEX IF NOT EXISTS ix_tasks_executor_id ON tasks (executor_id)",
+            "CREATE INDEX IF NOT EXISTS ix_tasks_document_id ON tasks (document_id)",
+            "CREATE INDEX IF NOT EXISTS ix_tasks_status ON tasks (status)",
+            "CREATE INDEX IF NOT EXISTS ix_tasks_deadline ON tasks (deadline)",
+            "CREATE INDEX IF NOT EXISTS ix_tasks_created_at ON tasks (created_at)",
+            "CREATE INDEX IF NOT EXISTS ix_yandex_reports_task_id ON yandex_reports (task_id)",
+            "CREATE INDEX IF NOT EXISTS ix_yandex_reports_executor_id ON yandex_reports (executor_id)",
+            "CREATE INDEX IF NOT EXISTS ix_yandex_reports_received_at ON yandex_reports (received_at)",
+            "CREATE INDEX IF NOT EXISTS ix_yandex_reports_kchs_number ON yandex_reports (kchs_number)",
+            "CREATE INDEX IF NOT EXISTS ix_yandex_reports_superseded_by_id ON yandex_reports (superseded_by_id)",
+            "CREATE INDEX IF NOT EXISTS ix_yandex_report_task_links_task_id ON yandex_report_task_links (task_id)",
+            "CREATE INDEX IF NOT EXISTS ix_task_notification_logs_task_id ON task_notification_logs (task_id)",
+            "CREATE INDEX IF NOT EXISTS ix_task_notification_logs_task_type ON task_notification_logs (task_id, notification_type)",
+        ):
+            db.session.execute(text(sql))
+        db.session.commit()
     except Exception as e:
         print(f"Error: {e}")
 
 if __name__ == '__main__':
-    app.run(debug=True, host='0.0.0.0', port=5000)
+    debug = os.environ.get('FLASK_ENV', 'production') != 'production'
+    app.run(debug=debug, host='0.0.0.0', port=5000)

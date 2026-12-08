@@ -1,10 +1,10 @@
-from flask import Blueprint, request, jsonify, render_template, current_app, send_file, Response
+from flask import Blueprint, request, jsonify, render_template, current_app, send_file, g
 from models import (
     db, Task, Executor, FileDocument, YandexReport, YandexReportTaskLink,
     NotificationSettings, NotificationRecipient, TaskNotificationLog,
 )
 from pdf_parser.pdf_engine import parse_pdf
-from portal_auth import require_write, require_admin, require_read, get_current_user
+from portal_auth import require_write, require_admin, require_read
 import hashlib
 import io
 import json
@@ -12,7 +12,8 @@ import os
 import re
 from collections import defaultdict
 from datetime import datetime, timedelta
-from sqlalchemy import delete, update
+from sqlalchemy import delete, update, func, nulls_first
+from sqlalchemy.orm import joinedload, selectinload, defer
 
 main = Blueprint('main', __name__)
 KCHZ_EXCEL_FILENAME = "kchz_traffic_light.xlsx"
@@ -116,16 +117,66 @@ def _get_district_names():
     return set(_get_district_links().keys())
 
 
+def _report_sort_key(report):
+    """Как PostgreSQL: ORDER BY received_at DESC NULLS FIRST, затем больший id."""
+    if report.received_at is None:
+        return (1, report.id or 0)
+    return (0, report.received_at, report.id or 0)
+
+
+def _remember_latest(bucket, task_id, report):
+    if not task_id or report is None:
+        return
+    current = bucket.get(task_id)
+    if current is None or _report_sort_key(report) > _report_sort_key(current):
+        bucket[task_id] = report
+
+
+def preload_latest_reports(task_ids):
+    """Один проход по отчётам и связям вместо запроса на каждое поручение.
+
+    Как и точечный поиск: отчёт с task_id важнее связи через yandex_report_task_links.
+    """
+    ids = {task_id for task_id in task_ids if task_id}
+    direct = {}
+    linked = {}
+    if ids:
+        for report in YandexReport.query.filter(YandexReport.task_id.in_(ids)).all():
+            _remember_latest(direct, report.task_id, report)
+        links = (
+            YandexReportTaskLink.query.options(joinedload(YandexReportTaskLink.report))
+            .filter(YandexReportTaskLink.task_id.in_(ids))
+            .all()
+        )
+        for link in links:
+            _remember_latest(linked, link.task_id, link.report)
+    bucket = {}
+    for task_id in ids:
+        bucket[task_id] = direct.get(task_id) or linked.get(task_id)
+    try:
+        g._latest_reports = bucket
+        g._latest_report_scope = ids
+    except RuntimeError:
+        pass
+    return bucket
+
+
 def _latest_report_for_task(task):
+    try:
+        scope = getattr(g, '_latest_report_scope', None)
+        if scope is not None and task.id in scope:
+            return g._latest_reports.get(task.id)
+    except RuntimeError:
+        pass
     report = YandexReport.query.filter_by(task_id=task.id).order_by(
-        YandexReport.received_at.desc()
+        nulls_first(YandexReport.received_at.desc()), YandexReport.id.desc()
     ).first()
     if report:
         return report
     link = (
         YandexReportTaskLink.query.filter_by(task_id=task.id)
         .join(YandexReport)
-        .order_by(YandexReport.received_at.desc())
+        .order_by(nulls_first(YandexReport.received_at.desc()), YandexReport.id.desc())
         .first()
     )
     return link.report if link else None
@@ -182,11 +233,34 @@ def _build_leaderboard_data():
     now = datetime.now()
     district_names = _get_district_names()
     district_links = _get_district_links()
+    district_executors = [
+        ex for ex in executors
+        if not district_names or ex.name in district_names
+    ]
+    ex_ids = [ex.id for ex in district_executors]
+    tasks_by_executor = defaultdict(list)
+    all_tasks = []
+    if ex_ids:
+        all_tasks = (
+            Task.query.filter(Task.executor_id.in_(ex_ids))
+            .order_by(Task.deadline.asc())
+            .all()
+        )
+        for task in all_tasks:
+            tasks_by_executor[task.executor_id].append(task)
+    preload_latest_reports(task.id for task in all_tasks)
 
-    for ex in executors:
-        if district_names and ex.name not in district_names:
-            continue
-        tasks = Task.query.filter_by(executor_id=ex.id).order_by(Task.deadline.asc()).all()
+    report_count = defaultdict(int)
+    last_report_by_executor = {}
+    if ex_ids:
+        for report in YandexReport.query.filter(YandexReport.executor_id.in_(ex_ids)).all():
+            report_count[report.executor_id] += 1
+            current = last_report_by_executor.get(report.executor_id)
+            if current is None or _report_sort_key(report) >= _report_sort_key(current):
+                last_report_by_executor[report.executor_id] = report
+
+    for ex in district_executors:
+        tasks = tasks_by_executor.get(ex.id) or []
         if not tasks:
             continue
 
@@ -221,7 +295,7 @@ def _build_leaderboard_data():
         else:
             color = "red"
 
-        last_report = YandexReport.query.filter_by(executor_id=ex.id).order_by(YandexReport.received_at.desc()).first()
+        last_report = last_report_by_executor.get(ex.id)
         leaders.append({
             "id": ex.id,
             "name": ex.name,
@@ -233,7 +307,7 @@ def _build_leaderboard_data():
             "percentage": percentage,
             "color": color,
             "district_url": district_links.get(ex.name),
-            "reports_count": YandexReport.query.filter_by(executor_id=ex.id).count(),
+            "reports_count": report_count[ex.id],
             "last_report_date": last_report.received_at.strftime("%d.%m.%Y %H:%M") if last_report and last_report.received_at else None,
             "last_report_file": last_report.filename if last_report else None,
             "timing": timing,
@@ -271,6 +345,7 @@ def _favorite_metrics(executor, period_key):
         Task.created_at <= end_date
     ).order_by(Task.created_at.asc())
     tasks = q.all()
+    preload_latest_reports(task.id for task in tasks)
 
     in_time = 0
     late = 0
@@ -328,13 +403,14 @@ def index():
 def dashboard():
     search_q = request.args.get('q', '').strip()
     debug_mode = request.args.get('debug', '0') == '1'
-    tasks = Task.query.all()
 
-    # Calculate stats for the dashboard cards
-    total_tasks = len(tasks)
-    completed_tasks = Task.query.filter_by(status='Выполнено').count()
-    overdue_tasks = Task.query.filter_by(status='Просрочено').count()
-    in_progress_tasks = Task.query.filter(Task.status.in_(['В работе', 'Ожидает'])).count()
+    # Счётчики без загрузки всех строк и без PDF-байтов документов.
+    total_tasks = db.session.query(func.count(Task.id)).scalar() or 0
+    completed_tasks = db.session.query(func.count(Task.id)).filter(Task.status == 'Выполнено').scalar() or 0
+    overdue_tasks = db.session.query(func.count(Task.id)).filter(Task.status == 'Просрочено').scalar() or 0
+    in_progress_tasks = db.session.query(func.count(Task.id)).filter(
+        Task.status.in_(['В работе', 'Ожидает'])
+    ).scalar() or 0
 
     percentage = int((completed_tasks / total_tasks * 100)) if total_tasks > 0 else 0
 
@@ -354,16 +430,21 @@ def dashboard():
         'year_tasks': year_tasks
     }
 
-    # Документы и «сирот»-задачи
+    # Документы и «сирот»-задачи. file_data (сам PDF) на страницу не нужен.
+    doc_load = (
+        defer(FileDocument.file_data),
+        selectinload(FileDocument.tasks).joinedload(Task.executor),
+    )
+    task_load = (joinedload(Task.executor),)
     if search_q:
         like_q = f'%{search_q}%'
-        documents = FileDocument.query.filter(
+        documents = FileDocument.query.options(*doc_load).filter(
             db.or_(
                 FileDocument.filename.ilike(like_q),
                 FileDocument.doc_number.ilike(like_q),
             )
         ).order_by(FileDocument.uploaded_at.desc()).all()
-        orphan_tasks = Task.query.filter(
+        orphan_tasks = Task.query.options(*task_load).filter(
             Task.document_id.is_(None),
             db.or_(
                 Task.title.ilike(like_q),
@@ -371,8 +452,12 @@ def dashboard():
             )
         ).all()
     else:
-        documents = FileDocument.query.order_by(FileDocument.uploaded_at.desc()).all()
-        orphan_tasks = Task.query.filter_by(document_id=None).all()
+        documents = FileDocument.query.options(*doc_load).order_by(FileDocument.uploaded_at.desc()).all()
+        orphan_tasks = Task.query.options(*task_load).filter_by(document_id=None).all()
+
+    preload_latest_reports(
+        [task.id for doc in documents for task in doc.tasks] + [task.id for task in orphan_tasks]
+    )
 
     settings = NotificationSettings.query.first()
     deadline_colors_enabled = True if not settings else settings.enable_deadline_colors
@@ -417,7 +502,6 @@ def dashboard():
         _enrich_task_timing(t)
 
     return render_template('dashboard.html',
-                           tasks=tasks,
                            stats=stats,
                            documents=active_documents,
                            completed_documents=completed_documents,
@@ -719,7 +803,7 @@ def export_excel():
             cell.border = thin_border
 
         # Данные
-        tasks = Task.query.order_by(Task.deadline).all()
+        tasks = Task.query.options(joinedload(Task.executor)).order_by(Task.deadline).all()
         for i, task in enumerate(tasks, 2):
             doc_name = task.document.filename if task.document else 'Ручной ввод'
             row_data = [
@@ -899,13 +983,24 @@ def _get_kchz_analytics():
         yellow = 0
         red = 0
 
+        totals = dict(
+            db.session.query(Task.executor_id, func.count(Task.id))
+            .group_by(Task.executor_id)
+            .all()
+        )
+        done = dict(
+            db.session.query(Task.executor_id, func.count(Task.id))
+            .filter(Task.status == 'Выполнено')
+            .group_by(Task.executor_id)
+            .all()
+        )
         for ex in executors:
             if district_names and ex.name not in district_names:
                 continue
-            ex_total = Task.query.filter_by(executor_id=ex.id).count()
+            ex_total = totals.get(ex.id, 0)
             if ex_total == 0:
                 continue
-            ex_done = Task.query.filter_by(executor_id=ex.id, status='Выполнено').count()
+            ex_done = done.get(ex.id, 0)
             pct = int(ex_done / ex_total * 100) if ex_total > 0 else 0
 
             districts.append({
@@ -991,8 +1086,10 @@ def yandex_test():
 @main.route('/api/yandex/districts-status')
 def yandex_districts_status():
     try:
+        from services.cache import cached_json
         from services.yandex_disk import scan_districts_status
-        return jsonify(scan_districts_status())
+        # Список публичных папок бьёт в API Яндекса по каждому району.
+        return jsonify(cached_json('yandex:districts-status', 60, scan_districts_status))
     except Exception as e:
         current_app.logger.error(f"Districts status error: {e}", exc_info=True)
         return jsonify({"error": str(e)}), 500
@@ -1000,10 +1097,19 @@ def yandex_districts_status():
 
 @main.route('/api/yandex/reports')
 def yandex_reports():
-    from models import YandexReportTaskLink
     from services.yandex_disk import _report_status_label
     include_archived = request.args.get('include_archived', '').lower() in ('1', 'true', 'yes')
-    reports = YandexReport.query.order_by(YandexReport.received_at.desc()).all()
+    limit = request.args.get('limit', type=int)
+    offset = request.args.get('offset', type=int) or 0
+    query = YandexReport.query.options(
+        selectinload(YandexReport.task_links),
+        joinedload(YandexReport.executor),
+    ).order_by(nulls_first(YandexReport.received_at.desc()), YandexReport.id.desc())
+    if not include_archived:
+        query = query.filter(YandexReport.superseded_by_id.is_(None))
+    if limit is not None and limit > 0:
+        query = query.limit(min(limit, 500)).offset(max(offset, 0))
+    reports = query.all()
     payload = []
     for r in reports:
         is_superseded = bool(r.superseded_by_id)
@@ -1013,7 +1119,7 @@ def yandex_reports():
         parsed_items = _parse_yandex_report_items(r.parsed_item_numbers)
         details = _parse_yandex_match_details(r.match_details)
         status, status_label = _report_status_label(r.items_matched, parsed_items)
-        links = YandexReportTaskLink.query.filter_by(report_id=r.id).all()
+        links = list(r.task_links)
         confidences = [lnk.confidence for lnk in links if lnk.confidence is not None]
         avg_confidence = round(sum(confidences) / len(confidences), 2) if confidences else None
         payload.append({
